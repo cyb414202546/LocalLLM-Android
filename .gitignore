@@ -18,3 +18,5 @@ local.properties
 *.bin
 *.mnn
 *.mnn.weight
+third_party/
+app/src/main/cpp/build-jni/

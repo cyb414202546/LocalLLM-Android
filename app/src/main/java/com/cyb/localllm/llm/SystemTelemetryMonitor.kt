@@ -27,9 +27,9 @@ private const val TELEMETRY_TAG = "LocalLlmTelemetry"
 
 enum class InferencePhase(val label: String) {
     IDLE("空闲"),
-    ENGINE_INIT("GPU 编译/加载"),
-    PREFILL("GPU Prefill"),
-    DECODE("GPU Decode"),
+    ENGINE_INIT("NPU 加载"),
+    PREFILL("NPU Prefill"),
+    DECODE("NPU Decode"),
 }
 
 data class TelemetrySample(

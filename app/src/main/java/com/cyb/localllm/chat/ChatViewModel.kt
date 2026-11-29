@@ -5,6 +5,8 @@ import android.os.Build
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.cyb.localllm.llm.ACCEL_GPU
+import com.cyb.localllm.llm.ACCEL_HTP
 import com.cyb.localllm.llm.DeviceMemoryMonitor
 import com.cyb.localllm.llm.LocalLlmSessionManager
 import com.cyb.localllm.llm.LocalModelFile
@@ -27,6 +29,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val idGenerator = AtomicLong(1L)
     private var generationJob: Job? = null
     private var pendingDemoPrompt: String? = null
+    private var pendingComparison = false
 
     private val _uiState = MutableStateFlow(buildInitialState(application))
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
@@ -95,7 +98,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     modelPath = target.file.absolutePath,
                     maxNumTokens = maxTokens,
                     enableThinking = thinking,
-                    useShaderCache = true,
+                    accelerator = if (_uiState.value.useGpu) ACCEL_GPU else ACCEL_HTP,
                 )
                 _uiState.update {
                     it.copy(
@@ -111,8 +114,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     pendingDemoPrompt = null
                     sendMessage(demo)
                 }
+                if (pendingComparison) {
+                    pendingComparison = false
+                    runAcceleratorComparison()
+                }
             } catch (t: Throwable) {
-                Log.e(TAG, "GPU engine init failed", t)
+                Log.e(TAG, "Hexagon engine init failed", t)
                 _uiState.update {
                     it.copy(
                         engineStatus = EngineStatus.Error(
@@ -127,6 +134,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onInputChanged(text: String) {
         _uiState.update { it.copy(inputText = text) }
+    }
+
+    fun enqueueComparison() {
+        if (_uiState.value.engineStatus is EngineStatus.Ready && !_uiState.value.isRunningBenchmark) {
+            runAcceleratorComparison()
+        } else {
+            pendingComparison = true
+        }
     }
 
     fun enqueueDemoPrompt(prompt: String) {
@@ -320,7 +335,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     messages = emptyList(),
                     kvTokenCount = 0,
                     memory = DeviceMemoryMonitor.snapshot(),
-                    snackbarMessage = "已开启新对话，GPU KV 缓存已清空",
+                    snackbarMessage = "已开启新对话，Hexagon KV 已清空",
                 )
             }
         }
@@ -333,6 +348,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 snackbarMessage = if (enabled) "已开启深度思考模式" else "已关闭深度思考（更快响应）",
             )
         }
+    }
+
+    fun setUseGpu(useGpu: Boolean) {
+        if (useGpu == _uiState.value.useGpu) return
+        _uiState.update { it.copy(useGpu = useGpu, messages = emptyList(), kvTokenCount = 0) }
+        initializeEngine(_uiState.value.selectedModel)
     }
 
     fun setMaxNumTokens(tokens: Int) {
@@ -353,10 +374,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearShaderCache() {
         viewModelScope.launch {
-            val count = sessionManager.clearShaderCache()
             _uiState.update {
                 it.copy(
-                    snackbarMessage = "已清理 $count 个 GPU Shader 缓存文件",
+                    snackbarMessage = "Hexagon 不使用 GPU Shader 缓存",
                     memory = DeviceMemoryMonitor.snapshot(),
                 )
             }
@@ -375,6 +395,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     prefillTokens = 256,
                     decodeTokens = 128,
                     maxNumTokens = _uiState.value.maxNumTokens,
+                    accelerator = if (_uiState.value.useGpu) ACCEL_GPU else ACCEL_HTP,
                 )
                 _uiState.update {
                     it.copy(
@@ -383,7 +404,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         memory = DeviceMemoryMonitor.snapshot(),
                         kvTokenCount = 0,
                         snackbarMessage = String.format(
-                            "GPU 测速完成：PP %.1f / TG %.1f tok/s",
+                            "Hexagon 测速完成：PP %.1f / TG %.1f tok/s",
                             summary.prefillTokPerSec,
                             summary.decodeTokPerSec,
                         ),
@@ -393,7 +414,52 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         isRunningBenchmark = false,
-                        snackbarMessage = "GPU 测速失败：${t.message}",
+                        snackbarMessage = "Hexagon 测速失败：${t.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun runAcceleratorComparison() {
+        val model = _uiState.value.selectedModel ?: return
+        if (_uiState.value.isGenerating || _uiState.value.isRunningBenchmark) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isRunningBenchmark = true, comparisonText = "正在依次测 Hexagon 和 OpenCL（pp256 / tg128）...") }
+            try {
+                val (htp, gpu) = sessionManager.compareAccelerators(
+                    modelPath = model.file.absolutePath,
+                    maxNumTokens = _uiState.value.maxNumTokens,
+                )
+                val text = String.format(
+                    java.util.Locale.US,
+                    "同一份 Q4_0，pp%d / tg%d\nHexagon  Prefill %.1f  Decode %.1f tok/s\nOpenCL   Prefill %.1f  Decode %.1f tok/s",
+                    htp.prefillTokens,
+                    htp.decodeTokens,
+                    htp.prefillTokPerSec,
+                    htp.decodeTokPerSec,
+                    gpu.prefillTokPerSec,
+                    gpu.decodeTokPerSec,
+                )
+                Log.i("LocalLlmNpu", text)
+                _uiState.update {
+                    it.copy(
+                        isRunningBenchmark = false,
+                        useGpu = true,
+                        comparisonText = text,
+                        lastBenchmark = gpu,
+                        memory = DeviceMemoryMonitor.snapshot(),
+                        kvTokenCount = 0,
+                        snackbarMessage = "NPU / GPU 对比完成",
+                    )
+                }
+            } catch (t: Throwable) {
+                Log.e("LocalLlmNpu", "accelerator comparison failed", t)
+                _uiState.update {
+                    it.copy(
+                        isRunningBenchmark = false,
+                        comparisonText = "对比失败：${t.message}",
+                        snackbarMessage = "对比失败：${t.message}",
                     )
                 }
             }

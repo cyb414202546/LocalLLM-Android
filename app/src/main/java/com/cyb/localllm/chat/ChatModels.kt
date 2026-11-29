@@ -62,6 +62,8 @@ data class ChatUiState(
     val isGenerating: Boolean = false,
     val enableThinking: Boolean = false,
     val maxNumTokens: Int = 2048,
+    val useGpu: Boolean = false,
+    val comparisonText: String? = null,
     val kvTokenCount: Int = 0,
     val memory: MemorySnapshot = DeviceMemoryMonitor.snapshot(),
     val isRunningBenchmark: Boolean = false,

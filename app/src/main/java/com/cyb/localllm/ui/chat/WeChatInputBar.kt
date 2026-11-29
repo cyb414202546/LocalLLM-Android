@@ -117,9 +117,9 @@ fun WeChatInputBar(
                     if (inputText.isEmpty()) {
                         Text(
                             text = if (isEngineReady) {
-                                if (enableThinking) "发消息（已开深度思考）..." else "发消息给玄戒 GPU 助手..."
+                                if (enableThinking) "发消息（已开深度思考）..." else "发消息给 Hexagon NPU 助手..."
                             } else {
-                                "等待 GPU 引擎初始化完成..."
+                                "等待 Hexagon NPU 加载完成..."
                             },
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),

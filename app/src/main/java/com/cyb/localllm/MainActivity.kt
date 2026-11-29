@@ -35,6 +35,8 @@ class MainActivity : ComponentActivity() {
                     onRescanModels = chatViewModel::scanModelsAndPreload,
                     onClearCache = chatViewModel::clearShaderCache,
                     onRunBenchmark = chatViewModel::runQuickGpuBenchmark,
+                    onSelectAccelerator = chatViewModel::setUseGpu,
+                    onCompareAccelerators = chatViewModel::runAcceleratorComparison,
                     onRefreshMemory = chatViewModel::refreshMemory,
                     onCopyFeedback = chatViewModel::showSnackbar,
                     onConsumeSnackbar = chatViewModel::consumeSnackbar,
@@ -53,6 +55,9 @@ class MainActivity : ComponentActivity() {
         val demoPrompt = intent?.getStringExtra("demo_prompt")
         if (!demoPrompt.isNullOrBlank()) {
             chatViewModel.enqueueDemoPrompt(demoPrompt)
+        }
+        if (intent?.getBooleanExtra("compare_bench", false) == true) {
+            chatViewModel.enqueueComparison()
         }
     }
 }

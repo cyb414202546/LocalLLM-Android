@@ -272,7 +272,7 @@ private fun AssistantSpeechBubble(
                             color = MaterialTheme.colorScheme.errorContainer,
                         ) {
                             Text(
-                                text = "GPU 推理异常：$err",
+                                text = "NPU 推理异常：$err",
                                 modifier = Modifier.padding(8.dp),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onErrorContainer,
@@ -294,12 +294,12 @@ private fun AssistantSpeechBubble(
                     val summary = if (m.decodeTokPerSec > 0.0) {
                         String.format(
                             Locale.US,
-                            "GPU · %.1f tok/s · TTFT %.1fs",
+                            "NPU · %.1f tok/s · TTFT %.1fs",
                             m.decodeTokPerSec,
                             m.wallTtftMs / 1000.0,
                         )
                     } else {
-                        String.format(Locale.US, "GPU · %.1fs", m.wallTotalMs / 1000.0)
+                        String.format(Locale.US, "NPU · %.1fs", m.wallTotalMs / 1000.0)
                     }
                     Text(
                         text = summary,
@@ -356,12 +356,12 @@ private fun PrefillWaitingIndicator(startedAtMs: Long) {
         )
         Column {
             Text(
-                text = "GPU 正在思考...",
+                text = "NPU 正在思考...",
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
             )
             Text(
-                text = String.format(Locale.US, "OpenCL Prefill · %.1fs", elapsedMs / 1000.0),
+                text = String.format(Locale.US, "Hexagon Prefill · %.1fs", elapsedMs / 1000.0),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

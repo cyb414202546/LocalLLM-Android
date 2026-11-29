@@ -87,6 +87,8 @@ fun ChatScreen(
     onRescanModels: () -> Unit,
     onClearCache: () -> Unit,
     onRunBenchmark: () -> Unit,
+    onSelectAccelerator: (Boolean) -> Unit,
+    onCompareAccelerators: () -> Unit,
     onRefreshMemory: () -> Unit,
     onCopyFeedback: (String) -> Unit,
     onConsumeSnackbar: () -> Unit,
@@ -133,6 +135,7 @@ fun ChatScreen(
         topBar = {
             WeChatTopBar(
                 engineStatus = state.engineStatus,
+                useGpu = state.useGpu,
                 isGenerating = state.isGenerating,
                 hasMessages = state.messages.isNotEmpty(),
                 onNewChat = onNewChat,
@@ -253,6 +256,8 @@ fun ChatScreen(
             onRescanModels = onRescanModels,
             onClearCache = onClearCache,
             onRunBenchmark = onRunBenchmark,
+            onSelectAccelerator = onSelectAccelerator,
+            onCompareAccelerators = onCompareAccelerators,
         )
     }
 }
@@ -301,7 +306,7 @@ private fun WelcomeEmptyState(
             onClick = {},
             label = {
                 Text(
-                    text = "纯端侧离线运行 · 玄戒 O3 OpenCL GPU",
+                    text = "纯端侧离线运行 · 骁龙 8 Gen 2 Hexagon NPU",
                     style = MaterialTheme.typography.labelSmall,
                 )
             },
@@ -391,7 +396,7 @@ private fun MissingModelView(
         )
         Spacer(modifier = Modifier.height(12.dp))
         Text(
-            text = "未检测到本地 .litertlm 模型",
+            text = "未检测到 Qwen3.5-4B Q4_0 GGUF",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
         )
@@ -441,7 +446,7 @@ private fun EngineErrorView(
         )
         Spacer(modifier = Modifier.height(10.dp))
         Text(
-            text = "GPU 引擎初始化失败（未回退 CPU）",
+            text = "Hexagon NPU 初始化失败（不会回退到 CPU）",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
         )

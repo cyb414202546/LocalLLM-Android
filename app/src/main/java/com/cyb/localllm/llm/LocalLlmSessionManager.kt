@@ -3,29 +3,33 @@ package com.cyb.localllm.llm
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
-import com.google.ai.edge.litertlm.Backend
-import com.google.ai.edge.litertlm.BenchmarkInfo
-import com.google.ai.edge.litertlm.Contents
-import com.google.ai.edge.litertlm.Conversation
-import com.google.ai.edge.litertlm.ConversationConfig
-import com.google.ai.edge.litertlm.Engine
-import com.google.ai.edge.litertlm.EngineConfig
-import com.google.ai.edge.litertlm.ExperimentalApi
-import com.google.ai.edge.litertlm.ExperimentalFlags
-import com.google.ai.edge.litertlm.LogSeverity
-import com.google.ai.edge.litertlm.SamplerConfig
-import com.google.ai.edge.litertlm.ThinkingConfig
-import com.google.ai.edge.litertlm.benchmark
 import java.util.concurrent.Executors
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-private const val TAG = "LocalLlmGpu"
+private const val TAG = "LocalLlmNpu"
+
+const val ACCEL_HTP = 0
+const val ACCEL_GPU = 1
+
+private fun splitThink(raw: String): Pair<String, String> {
+    val start = raw.indexOf("<think>")
+    if (start < 0) {
+        return "" to raw
+    }
+    val end = raw.indexOf("</think>", start + 7)
+    if (end < 0) {
+        return raw.substring(start + 7) to raw.substring(0, start)
+    }
+    val thought = raw.substring(start + 7, end).trim()
+    val answer = (raw.substring(0, start) + raw.substring(end + 8)).trimStart()
+    return thought to answer
+}
 
 data class EngineLoadResult(
     val modelPath: String,
@@ -67,262 +71,226 @@ data class NativeBenchmarkSummary(
 )
 
 /**
- * Strictly GPU-only (OpenCL) LiteRT-LM 0.20.0 session manager.
- * All native Engine / Conversation operations are serialized on a dedicated single thread.
+ * Qwen3.5-4B Q4_0 on the Qualcomm Hexagon HTP via llama.cpp.
+ * The device list passed to llama.cpp contains only HTP. If the NPU is missing, load fails.
  */
 class LocalLlmSessionManager(private val appContext: Context) {
 
     private val executor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "LiteRtGpuEngineThread").apply { isDaemon = true }
+        Thread(runnable, "HexagonNpuThread").apply { isDaemon = true }
     }
     private val dispatcher = executor.asCoroutineDispatcher()
     private val mutex = Mutex()
 
-    private var engine: Engine? = null
-    private var conversation: Conversation? = null
+    private var handle: Long = 0
     private var activeModelPath: String? = null
     private var activeMaxNumTokens: Int = 2048
     private var activeEnableThinking: Boolean = false
+    private var activeAccelerator: Int = ACCEL_HTP
 
-    init {
-        Engine.setNativeMinLogSeverity(LogSeverity.INFO)
-    }
-
-    @OptIn(ExperimentalApi::class)
     suspend fun ensureInitialized(
         modelPath: String,
         maxNumTokens: Int = 2048,
         enableThinking: Boolean = false,
-        useShaderCache: Boolean = true,
+        accelerator: Int = ACCEL_HTP,
     ): EngineLoadResult = withContext(dispatcher) {
-        mutex.withLock {
-            val needReloadEngine = engine == null ||
-                activeModelPath != modelPath ||
-                activeMaxNumTokens != maxNumTokens
+        mutex.withLock { loadLocked(modelPath, maxNumTokens, enableThinking, accelerator) }
+    }
 
-            var initMs = 0L
-            if (needReloadEngine) {
-                releaseLocked()
-
-                val cacheArg = if (useShaderCache) {
-                    ModelLocator.cacheDir(appContext).absolutePath
-                } else {
-                    ":nocache"
-                }
-
-                Log.i(TAG, "Initializing LiteRT-LM GPU Engine (OpenCL ONLY): model=$modelPath, maxNumTokens=$maxNumTokens")
-                ExperimentalFlags.enableBenchmark = true
-                val config = EngineConfig(
-                    modelPath = modelPath,
-                    backend = Backend.GPU(), // Strictly GPU, never CPU fallback
-                    maxNumTokens = maxNumTokens,
-                    cacheDir = cacheArg,
-                )
-
-                val startMs = SystemClock.elapsedRealtime()
-                val createdEngine = Engine(config)
-                createdEngine.initialize()
-                initMs = SystemClock.elapsedRealtime() - startMs
-
-                engine = createdEngine
-                activeModelPath = modelPath
-                activeMaxNumTokens = maxNumTokens
-                Log.i(TAG, "GPU Engine ready in ${initMs}ms | ${DeviceMemoryMonitor.snapshot().formatSummary()}")
-            }
-
-            if (conversation == null || activeEnableThinking != enableThinking) {
-                recreateConversationLocked(enableThinking)
-            }
-
-            EngineLoadResult(
-                modelPath = modelPath,
-                initTimeMs = initMs,
-                maxNumTokens = maxNumTokens,
-                memoryAfter = DeviceMemoryMonitor.snapshot(),
-            )
+    private fun loadLocked(
+        modelPath: String,
+        maxNumTokens: Int,
+        enableThinking: Boolean,
+        accelerator: Int,
+    ): EngineLoadResult {
+        LlamaNative.prepare(appContext)
+        val probe = LlamaNative.nativeProbe()
+        Log.i(TAG, "Hexagon devices: $probe")
+        if (!probe.contains("HTP") && !probe.contains("Hexagon")) {
+            error("Hexagon HTP was not selected: $probe")
         }
+
+        var initMs = 0L
+        val reload = handle == 0L || activeModelPath != modelPath || activeMaxNumTokens != maxNumTokens ||
+            activeAccelerator != accelerator
+        if (reload) {
+            releaseLocked()
+            val backend = if (accelerator == ACCEL_GPU) "OpenCL GPU" else "Hexagon HTP"
+            Log.i(TAG, "Loading Q4_0 GGUF on $backend: $modelPath n_ctx=$maxNumTokens")
+            val started = SystemClock.elapsedRealtime()
+            handle = LlamaNative.nativeLoad(modelPath, maxNumTokens, accelerator)
+            initMs = SystemClock.elapsedRealtime() - started
+            if (handle == 0L) {
+                error("$backend model load returned an empty session")
+            }
+            activeModelPath = modelPath
+            activeMaxNumTokens = maxNumTokens
+            activeAccelerator = accelerator
+            Log.i(TAG, "$backend session ready in ${initMs}ms | ${DeviceMemoryMonitor.snapshot().formatSummary()}")
+        }
+        if (reload || activeEnableThinking != enableThinking) {
+            LlamaNative.nativeReset(handle, enableThinking)
+            activeEnableThinking = enableThinking
+        }
+        return EngineLoadResult(modelPath, initMs, maxNumTokens, DeviceMemoryMonitor.snapshot())
     }
 
     suspend fun resetConversation(enableThinking: Boolean) = withContext(dispatcher) {
         mutex.withLock {
-            if (engine != null) {
-                recreateConversationLocked(enableThinking)
-            } else {
+            if (handle != 0L) {
+                LlamaNative.nativeReset(handle, enableThinking)
                 activeEnableThinking = enableThinking
             }
         }
     }
 
-    @OptIn(ExperimentalApi::class)
     fun streamMessage(
         prompt: String,
         enableThinking: Boolean,
         maxOutputTokens: Int = 512,
-    ): Flow<StreamEvent> = flow {
-        val conv = mutex.withLock {
-            checkNotNull(engine) { "GPU 引擎尚未初始化" }
-            if (conversation == null) {
-                recreateConversationLocked(enableThinking)
-            }
-            checkNotNull(conversation)
-        }
-
-        val startMs = SystemClock.elapsedRealtime()
+    ): Flow<StreamEvent> = callbackFlow {
+        val started = SystemClock.elapsedRealtime()
         var firstTokenMs: Long? = null
+        val answer = StringBuilder()
+        val thought = StringBuilder()
+        val raw = StringBuilder()
 
-        val thinkingCfg = ThinkingConfig(
-            enableThinking = enableThinking,
-            thinkingTokenBudget = if (enableThinking) 256 else 0,
-        )
-
-        conv.sendMessageAsync(
-            text = prompt,
-            maxOutputToken = maxOutputTokens,
-            thinkingConfig = thinkingCfg,
-        ).collect { chunk ->
-            val textDelta = chunk.contents.toString()
-            val thoughtDelta = chunk.channels["thought"].orEmpty()
-            if (textDelta.isNotEmpty() || thoughtDelta.isNotEmpty()) {
-                if (firstTokenMs == null) {
-                    firstTokenMs = SystemClock.elapsedRealtime() - startMs
-                }
-                emit(
-                    StreamEvent.Delta(
-                        text = textDelta,
-                        thought = thoughtDelta,
-                        wallTtftMs = firstTokenMs,
-                    )
-                )
+        mutex.withLock {
+            check(handle != 0L) { "Hexagon session is not loaded" }
+            if (activeEnableThinking != enableThinking) {
+                LlamaNative.nativeReset(handle, enableThinking)
+                activeEnableThinking = enableThinking
             }
+            LlamaNative.nativeGenerate(
+                handle,
+                prompt,
+                maxOutputTokens,
+                enableThinking,
+                object : PieceCallback {
+                    override fun onPiece(text: String) {
+                        if (text.isEmpty()) {
+                            return
+                        }
+                        if (firstTokenMs == null) {
+                            firstTokenMs = SystemClock.elapsedRealtime() - started
+                        }
+                        raw.append(text)
+                        val (thoughtNow, answerNow) = splitThink(raw.toString())
+                        val thoughtDelta = thoughtNow.removePrefix(thought.toString())
+                        val textDelta = answerNow.removePrefix(answer.toString())
+                        thought.clear()
+                        thought.append(thoughtNow)
+                        answer.clear()
+                        answer.append(answerNow)
+                        if (textDelta.isNotEmpty() || thoughtDelta.isNotEmpty()) {
+                            trySend(
+                                StreamEvent.Delta(
+                                    text = textDelta,
+                                    thought = thoughtDelta,
+                                    wallTtftMs = firstTokenMs,
+                                )
+                            )
+                        }
+                    }
+                },
+            )
         }
 
-        val totalMs = SystemClock.elapsedRealtime() - startMs
-        val benchInfo = runCatching { conv.getBenchmarkInfo() }.getOrNull()
-        val kvTokens = runCatching { conv.getTokenCount() }.getOrDefault(0)
-        val memAfter = DeviceMemoryMonitor.snapshot()
-
-        emit(
+        val metrics = LlamaNative.nativeLastMetrics(handle)
+        val totalMs = SystemClock.elapsedRealtime() - started
+        trySend(
             StreamEvent.Completed(
                 GenerationMetrics(
                     wallTtftMs = firstTokenMs ?: totalMs,
                     wallTotalMs = totalMs,
-                    prefillTokens = benchInfo?.lastPrefillTokenCount ?: 0,
-                    prefillTokPerSec = benchInfo?.lastPrefillTokensPerSecond ?: 0.0,
-                    decodeTokens = benchInfo?.lastDecodeTokenCount ?: 0,
-                    decodeTokPerSec = benchInfo?.lastDecodeTokensPerSecond ?: 0.0,
-                    kvTokenCount = kvTokens,
-                    memoryAfter = memAfter,
+                    prefillTokens = metrics.getOrElse(0) { 0f }.toInt(),
+                    prefillTokPerSec = metrics.getOrElse(1) { 0f }.toDouble(),
+                    decodeTokens = metrics.getOrElse(2) { 0f }.toInt(),
+                    decodeTokPerSec = metrics.getOrElse(3) { 0f }.toDouble(),
+                    kvTokenCount = LlamaNative.nativeKvTokens(handle),
+                    memoryAfter = DeviceMemoryMonitor.snapshot(),
                 )
             )
         )
+        close()
     }.flowOn(dispatcher)
 
     fun cancelActiveGeneration() {
-        runCatching {
-            conversation?.cancelProcess()
+        if (handle != 0L) {
+            runCatching { LlamaNative.nativeCancel(handle) }
         }
     }
 
-    suspend fun clearShaderCache(): Int = withContext(dispatcher) {
-        mutex.withLock {
-            val dir = ModelLocator.cacheDir(appContext)
-            dir.listFiles()?.count { it.deleteRecursively() } ?: 0
-        }
-    }
-
-    @OptIn(ExperimentalApi::class)
     suspend fun runNativeGpuBenchmark(
         modelPath: String,
         prefillTokens: Int = 256,
         decodeTokens: Int = 128,
         maxNumTokens: Int = 2048,
+        accelerator: Int = ACCEL_HTP,
     ): NativeBenchmarkSummary = withContext(dispatcher) {
-        mutex.withLock {
-            // Release live conversation/engine so benchmark has full GPU memory headroom
-            val prevModel = activeModelPath
-            val prevMaxTokens = activeMaxNumTokens
-            val prevThinking = activeEnableThinking
-            releaseLocked()
+        mutex.withLock { benchmarkLocked(modelPath, prefillTokens, decodeTokens, maxNumTokens, accelerator) }
+    }
 
-            ExperimentalFlags.enableBenchmark = true
-            val info: BenchmarkInfo = benchmark(
-                modelPath = modelPath,
-                backend = Backend.GPU(),
-                prefillTokens = prefillTokens,
-                decodeTokens = decodeTokens,
-                cacheDir = ModelLocator.cacheDir(appContext).absolutePath,
-                contents = Contents.of("请简述移动端 GPU 运行大语言模型的优势与带宽瓶颈。"),
-                maxNumTokens = maxNumTokens,
-            )
-            val memAfter = DeviceMemoryMonitor.snapshot()
-
-            // Restore the previous engine so user can immediately continue chatting
-            if (prevModel != null) {
-                runCatching {
-                    val config = EngineConfig(
-                        modelPath = prevModel,
-                        backend = Backend.GPU(),
-                        maxNumTokens = prevMaxTokens,
-                        cacheDir = ModelLocator.cacheDir(appContext).absolutePath,
-                    )
-                    val restored = Engine(config)
-                    restored.initialize()
-                    engine = restored
-                    activeModelPath = prevModel
-                    activeMaxNumTokens = prevMaxTokens
-                    recreateConversationLocked(prevThinking)
-                }
-            }
-
-            NativeBenchmarkSummary(
-                prefillTokens = info.lastPrefillTokenCount,
-                prefillTokPerSec = info.lastPrefillTokensPerSecond,
-                decodeTokens = info.lastDecodeTokenCount,
-                decodeTokPerSec = info.lastDecodeTokensPerSecond,
-                initTimeSec = info.initTimeInSecond,
-                ttftSec = info.timeToFirstTokenInSecond,
-                maxNumTokens = info.maxNumTokens,
-                memoryAfter = memAfter,
-            )
-        }
+    private fun benchmarkLocked(
+        modelPath: String,
+        prefillTokens: Int,
+        decodeTokens: Int,
+        maxNumTokens: Int,
+        accelerator: Int,
+    ): NativeBenchmarkSummary {
+        loadLocked(modelPath, maxNumTokens, activeEnableThinking, accelerator)
+        val started = SystemClock.elapsedRealtime()
+        val values = LlamaNative.nativeBenchmark(handle, prefillTokens, decodeTokens)
+        val elapsed = SystemClock.elapsedRealtime() - started
+        LlamaNative.nativeReset(handle, activeEnableThinking)
+        return NativeBenchmarkSummary(
+            prefillTokens = values.getOrElse(0) { 0f }.toInt(),
+            prefillTokPerSec = values.getOrElse(1) { 0f }.toDouble(),
+            decodeTokens = values.getOrElse(2) { 0f }.toInt(),
+            decodeTokPerSec = values.getOrElse(3) { 0f }.toDouble(),
+            initTimeSec = elapsed / 1000.0,
+            ttftSec = if (values.getOrElse(1) { 0f } > 0f) {
+                values[0] / values[1].toDouble()
+            } else {
+                0.0
+            },
+            maxNumTokens = maxNumTokens,
+            memoryAfter = DeviceMemoryMonitor.snapshot(),
+        )
     }
 
     suspend fun closeAll() = withContext(dispatcher) {
-        mutex.withLock {
-            releaseLocked()
-        }
+        mutex.withLock { releaseLocked() }
         executor.shutdown()
     }
 
-    private fun recreateConversationLocked(enableThinking: Boolean) {
-        runCatching { conversation?.cancelProcess() }
-        runCatching { conversation?.close() }
-        val currentEngine = checkNotNull(engine)
-        val convConfig = ConversationConfig(
-            systemInstruction = Contents.of(
-                "你是一个运行在用户手机本地 GPU 上的智能中文助手。回答应清晰、自然、简洁友好，善用条理与要点表达。"
-            ),
-            samplerConfig = SamplerConfig(
-                topK = 20,
-                topP = 0.8,
-                temperature = 0.7,
-            ),
-            maxOutputToken = 512,
-            thinkingConfig = ThinkingConfig(
-                enableThinking = enableThinking,
-                thinkingTokenBudget = if (enableThinking) 256 else 0,
-            ),
-        )
-        conversation = currentEngine.createConversation(convConfig)
-        activeEnableThinking = enableThinking
+    private fun releaseLocked() {
+        if (handle != 0L) {
+            runCatching { LlamaNative.nativeCancel(handle) }
+            runCatching { LlamaNative.nativeFree(handle) }
+        }
+        handle = 0
+        activeModelPath = null
     }
 
-    private fun releaseLocked() {
-        runCatching { conversation?.cancelProcess() }
-        runCatching { conversation?.close() }
-        conversation = null
-        runCatching { engine?.close() }
-        engine = null
-        activeModelPath = null
+    suspend fun compareAccelerators(
+        modelPath: String,
+        prefillTokens: Int = 256,
+        decodeTokens: Int = 128,
+        maxNumTokens: Int = 2048,
+    ): Pair<NativeBenchmarkSummary, NativeBenchmarkSummary> = withContext(dispatcher) {
+        mutex.withLock {
+            val htp = benchmarkLocked(modelPath, prefillTokens, decodeTokens, maxNumTokens, ACCEL_HTP)
+            Log.i(
+                TAG,
+                "COMPARE HTP pp${htp.prefillTokens}=${"%.2f".format(htp.prefillTokPerSec)} tg${htp.decodeTokens}=${"%.2f".format(htp.decodeTokPerSec)}",
+            )
+            val gpu = benchmarkLocked(modelPath, prefillTokens, decodeTokens, maxNumTokens, ACCEL_GPU)
+            Log.i(
+                TAG,
+                "COMPARE GPU pp${gpu.prefillTokens}=${"%.2f".format(gpu.prefillTokPerSec)} tg${gpu.decodeTokens}=${"%.2f".format(gpu.decodeTokPerSec)}",
+            )
+            htp to gpu
+        }
     }
 }

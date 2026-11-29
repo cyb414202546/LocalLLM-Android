@@ -43,6 +43,7 @@ import com.cyb.localllm.ui.theme.LocalChatPalette
 @Composable
 fun WeChatTopBar(
     engineStatus: EngineStatus,
+    useGpu: Boolean,
     isGenerating: Boolean,
     hasMessages: Boolean,
     onNewChat: () -> Unit,
@@ -57,11 +58,11 @@ fun WeChatTopBar(
     }
 
     val (dotColor, statusText) = when {
-        isGenerating -> palette.accentGreen to "GPU 正在生成回复..."
-        engineStatus is EngineStatus.Ready -> palette.accentGreen to "OpenCL GPU · 就绪"
-        engineStatus is EngineStatus.Loading -> Color(0xFFE5A000) to "正在加载 GPU 引擎..."
-        engineStatus is EngineStatus.MissingModel -> MaterialTheme.colorScheme.error to "未检测到本地模型"
-        engineStatus is EngineStatus.Error -> MaterialTheme.colorScheme.error to "GPU 初始化失败"
+        isGenerating -> palette.accentGreen to if (useGpu) "Adreno GPU 正在生成..." else "Hexagon NPU 正在生成..."
+        engineStatus is EngineStatus.Ready -> palette.accentGreen to if (useGpu) "Adreno OpenCL · 就绪" else "Hexagon HTP · 就绪"
+        engineStatus is EngineStatus.Loading -> Color(0xFFE5A000) to if (useGpu) "正在把 Q4_0 加载到 GPU..." else "正在把 Q4_0 加载到 NPU..."
+        engineStatus is EngineStatus.MissingModel -> MaterialTheme.colorScheme.error to "未检测到 Q4_0 GGUF"
+        engineStatus is EngineStatus.Error -> MaterialTheme.colorScheme.error to "NPU 初始化失败"
         else -> MaterialTheme.colorScheme.outline to "等待初始化"
     }
 
@@ -140,7 +141,7 @@ fun WeChatTopBar(
                     trackColor = palette.accentGreen.copy(alpha = 0.18f),
                 )
                 Text(
-                    text = "正在通过 OpenCL 初始化玄戒 O3 GPU 引擎（热启约 10 秒）...",
+                    text = "正在把 Qwen3.5-4B Q4_0 加载到骁龙 Hexagon NPU...",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

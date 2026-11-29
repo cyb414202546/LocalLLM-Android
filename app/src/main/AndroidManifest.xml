@@ -6,6 +6,7 @@
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
+        android:extractNativeLibs="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:largeHeap="true"
@@ -13,12 +14,15 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.LocalLLM">
 
-        <!-- Required for LiteRT-LM OpenCL GPU backend on Android 12+ -->
+        <!-- Hexagon's host runtime may still resolve the vendor OpenCL loader. Compute stays on HTP. -->
         <uses-native-library
             android:name="libvndksupport.so"
             android:required="false" />
         <uses-native-library
             android:name="libOpenCL.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libcdsprpc.so"
             android:required="false" />
         <activity
             android:name=".MainActivity"

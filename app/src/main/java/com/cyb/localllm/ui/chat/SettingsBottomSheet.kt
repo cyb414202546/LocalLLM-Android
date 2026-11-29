@@ -64,6 +64,8 @@ fun SettingsBottomSheet(
     onRescanModels: () -> Unit,
     onClearCache: () -> Unit,
     onRunBenchmark: () -> Unit,
+    onSelectAccelerator: (Boolean) -> Unit,
+    onCompareAccelerators: () -> Unit,
 ) {
     val palette = LocalChatPalette.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -87,7 +89,7 @@ fun SettingsBottomSheet(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text(
-                text = "端侧 GPU 引擎与模型设置",
+                text = "端侧 Hexagon NPU 与模型",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
@@ -122,14 +124,28 @@ fun SettingsBottomSheet(
                     }
 
                     Text(
-                        text = if (state.openClReady) {
-                            "加速后端：LiteRT-LM 0.20.0 · OpenCL GPU ONLY（零 CPU 回退）"
+                        text = if (state.useGpu) {
+                            "加速后端：llama.cpp OpenCL · 仅 Adreno GPU（Q4_0，不回退 CPU）"
                         } else {
-                            "加速后端：OpenCL 不可用"
+                            "加速后端：llama.cpp ggml-hexagon · 仅 HTP（Q4_0，不回退 CPU）"
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (state.openClReady) palette.accentGreen else MaterialTheme.colorScheme.error,
+                        color = palette.accentGreen,
                     )
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        SegmentedButton(
+                            selected = !state.useGpu,
+                            onClick = { onSelectAccelerator(false) },
+                            enabled = !state.isGenerating && !state.isRunningBenchmark,
+                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                        ) { Text("Hexagon NPU") }
+                        SegmentedButton(
+                            selected = state.useGpu,
+                            onClick = { onSelectAccelerator(true) },
+                            enabled = !state.isGenerating && !state.isRunningBenchmark,
+                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                        ) { Text("Adreno GPU") }
+                    }
 
                     Text(
                         text = "内存：RSS ${state.memory.processRssMb} MB（峰值 ${state.memory.processPeakRssMb} MB）· 可用 ${state.memory.deviceAvailableMb} / ${state.memory.deviceTotalMb} MB",
@@ -170,7 +186,7 @@ fun SettingsBottomSheet(
                             Text(
                                 text = String.format(
                                     Locale.US,
-                                    "本次 GPU 引擎初始化耗时：%.2f s",
+                                    "本次 Hexagon 加载耗时：%.2f s",
                                     ready.initTimeMs / 1000.0,
                                 ),
                                 style = MaterialTheme.typography.labelSmall,
@@ -184,12 +200,12 @@ fun SettingsBottomSheet(
             // Local Model Selector
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "本地模型（.litertlm）",
+                    text = "本地模型（只要 Q4_0 GGUF）",
                     style = MaterialTheme.typography.titleSmall,
                 )
                 if (state.availableModels.isEmpty()) {
                     Text(
-                        text = "未找到模型文件，请将 .litertlm 推送至应用 models 目录后刷新。",
+                        text = "未找到 Q4_0 GGUF。请把 Qwen3.5-4B-Q4_0.gguf 放到应用 models 目录。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
@@ -278,7 +294,7 @@ fun SettingsBottomSheet(
             // Diagnostics & Benchmark Actions
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "GPU 性能测速与维护",
+                    text = "Hexagon 测速",
                     style = MaterialTheme.typography.titleSmall,
                 )
 
@@ -289,11 +305,19 @@ fun SettingsBottomSheet(
                             color = palette.accentGreen,
                         )
                         Text(
-                            text = "正在运行 OpenCL GPU 基准测试 (pp256 / tg128)...",
+                            text = "正在用 Hexagon HTP 测速 (pp256 / tg128)...",
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.accentGreen,
                         )
                     }
+                }
+
+                state.comparisonText?.let { text ->
+                    Text(
+                        text = text,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
                 }
 
                 state.lastBenchmark?.let { b ->
@@ -309,7 +333,7 @@ fun SettingsBottomSheet(
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
-                                text = "最近一次 GPU Benchmark (pp${b.prefillTokens} / tg${b.decodeTokens})",
+                                text = "最近一次 Hexagon Benchmark (pp${b.prefillTokens} / tg${b.decodeTokens})",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -345,7 +369,13 @@ fun SettingsBottomSheet(
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("GPU 测速")
+                        Text(if (state.useGpu) "GPU 测速" else "NPU 测速")
+                    }
+                    OutlinedButton(
+                        onClick = onCompareAccelerators,
+                        enabled = state.selectedModel != null && !state.isGenerating && !state.isRunningBenchmark,
+                    ) {
+                        Text("对比")
                     }
 
                     OutlinedButton(
