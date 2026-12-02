@@ -17,17 +17,20 @@ private const val TAG = "LocalLlmNpu"
 const val ACCEL_HTP = 0
 const val ACCEL_GPU = 1
 
-private fun splitThink(raw: String): Pair<String, String> {
-    val start = raw.indexOf("<think>")
+private fun splitThink(raw: String, thinkingPrefill: Boolean): Pair<String, String> {
+    // Thinking mode already opened <think> in the prompt, so the generated
+    // stream starts inside the tag and does not repeat it.
+    val source = if (thinkingPrefill && !raw.contains("<think>")) "<think>$raw" else raw
+    val start = source.indexOf("<think>")
     if (start < 0) {
-        return "" to raw
+        return "" to source
     }
-    val end = raw.indexOf("</think>", start + 7)
+    val end = source.indexOf("</think>", start + 7)
     if (end < 0) {
-        return raw.substring(start + 7) to raw.substring(0, start)
+        return source.substring(start + 7) to source.substring(0, start)
     }
-    val thought = raw.substring(start + 7, end).trim()
-    val answer = (raw.substring(0, start) + raw.substring(end + 8)).trimStart()
+    val thought = source.substring(start + 7, end).trim()
+    val answer = (source.substring(0, start) + source.substring(end + 8)).trimStart()
     return thought to answer
 }
 
@@ -161,10 +164,15 @@ class LocalLlmSessionManager(private val appContext: Context) {
                 LlamaNative.nativeReset(handle, enableThinking)
                 activeEnableThinking = enableThinking
             }
+            // A thinking trace on Qwen3.5 often spends several hundred tokens before
+            // the closing tag. The old 512 cap ended inside the trace, so the answer never appeared.
+            val outputBudget = maxOutputTokens.coerceAtLeast(
+                (activeMaxNumTokens - 640).coerceIn(768, 1536)
+            )
             LlamaNative.nativeGenerate(
                 handle,
                 prompt,
-                maxOutputTokens,
+                outputBudget,
                 enableThinking,
                 object : PieceCallback {
                     override fun onPiece(text: String) {
@@ -175,18 +183,16 @@ class LocalLlmSessionManager(private val appContext: Context) {
                             firstTokenMs = SystemClock.elapsedRealtime() - started
                         }
                         raw.append(text)
-                        val (thoughtNow, answerNow) = splitThink(raw.toString())
-                        val thoughtDelta = thoughtNow.removePrefix(thought.toString())
-                        val textDelta = answerNow.removePrefix(answer.toString())
-                        thought.clear()
-                        thought.append(thoughtNow)
-                        answer.clear()
-                        answer.append(answerNow)
-                        if (textDelta.isNotEmpty() || thoughtDelta.isNotEmpty()) {
+                        val (thoughtNow, answerNow) = splitThink(raw.toString(), enableThinking)
+                        if (thoughtNow != thought.toString() || answerNow != answer.toString()) {
+                            thought.clear()
+                            thought.append(thoughtNow)
+                            answer.clear()
+                            answer.append(answerNow)
                             trySend(
                                 StreamEvent.Delta(
-                                    text = textDelta,
-                                    thought = thoughtDelta,
+                                    text = answerNow,
+                                    thought = thoughtNow,
                                     wallTtftMs = firstTokenMs,
                                 )
                             )

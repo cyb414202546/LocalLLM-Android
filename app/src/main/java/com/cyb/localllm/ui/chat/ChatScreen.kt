@@ -3,6 +3,7 @@ package com.cyb.localllm.ui.chat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -51,10 +53,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -71,6 +76,34 @@ import com.cyb.localllm.ui.theme.LocalChatPalette
 import kotlinx.coroutines.launch
 
 private const val TIMESTAMP_GAP_MS = 5L * 60L * 1000L
+private const val TAIL_SLOP_PX = 72
+
+private fun LazyListState.isTailVisible(): Boolean {
+    val info = layoutInfo
+    if (info.totalItemsCount == 0) return true
+    val last = info.visibleItemsInfo.lastOrNull() ?: return false
+    if (last.index < info.totalItemsCount - 1) return false
+    return last.offset + last.size <= info.viewportEndOffset + TAIL_SLOP_PX
+}
+
+/**
+ * Keep the end of the last bubble on screen. [scrollToItem] alone aligns the item start,
+ * so a reply taller than the viewport snaps back to its first line.
+ */
+private suspend fun LazyListState.revealTail() {
+    val lastIndex = layoutInfo.totalItemsCount - 1
+    if (lastIndex < 0) return
+    val visibleLast = layoutInfo.visibleItemsInfo.lastOrNull()
+    if (visibleLast == null || visibleLast.index != lastIndex) {
+        scrollToItem(lastIndex)
+    }
+    val item = layoutInfo.visibleItemsInfo.lastOrNull() ?: return
+    if (item.index != lastIndex) return
+    val delta = item.offset + item.size - layoutInfo.viewportEndOffset
+    if (delta > 1) {
+        scroll { scrollBy(delta.toFloat()) }
+    }
+}
 
 @Composable
 fun ChatScreen(
@@ -106,20 +139,51 @@ fun ChatScreen(
         onConsumeSnackbar()
     }
 
-    val isNearBottom by remember {
-        derivedStateOf {
-            val layout = listState.layoutInfo
-            val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: 0
-            layout.totalItemsCount == 0 || lastVisible >= layout.totalItemsCount - 2
+    // True only when the end of the last bubble is on screen. A streaming reply is one
+    // tall item, so "last index is visible" is also true while the user is reading its top.
+    val tailVisible by remember {
+        derivedStateOf { listState.isTailVisible() }
+    }
+    var followTail by remember { mutableStateOf(true) }
+    val scrollingProgrammatically = remember { mutableStateOf(false) }
+
+    suspend fun keepTailInView() {
+        if (state.messages.isEmpty()) return
+        scrollingProgrammatically.value = true
+        try {
+            listState.revealTail()
+            // Item height changes in the layout pass after the new tokens are composed.
+            withFrameNanos { }
+            listState.revealTail()
+        } finally {
+            scrollingProgrammatically.value = false
         }
     }
 
-    // Track message count & tail length to keep viewport anchored during streaming
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress to tailVisible }
+            .collect { (scrolling, atTail) ->
+                if (scrollingProgrammatically.value) return@collect
+                if (!scrolling) {
+                    followTail = atTail
+                } else if (!atTail) {
+                    followTail = false
+                }
+            }
+    }
+
+    // A new bubble should show its tail. Streaming updates must not, or a user who
+    // scrolled up gets pulled back.
     val lastContentLength = state.messages.lastOrNull()?.let { it.content.length + it.thought.length } ?: 0
+    var seenMessageCount by remember { mutableIntStateOf(0) }
     LaunchedEffect(state.messages.size, lastContentLength) {
-        if (state.messages.isNotEmpty() && isNearBottom) {
-            listState.scrollToItem(state.messages.lastIndex)
-        }
+        val newMessage = state.messages.size != seenMessageCount
+        seenMessageCount = state.messages.size
+        if (state.messages.isEmpty()) return@LaunchedEffect
+        if (newMessage) followTail = true
+        if (!followTail) return@LaunchedEffect
+        if (!newMessage && listState.isScrollInProgress && !scrollingProgrammatically.value) return@LaunchedEffect
+        keepTailInView()
     }
 
     val copyToClipboard: (String) -> Unit = { text ->
@@ -214,7 +278,7 @@ fun ChatScreen(
 
                         // Jump-to-bottom button when user scrolls up
                         androidx.compose.animation.AnimatedVisibility(
-                            visible = !isNearBottom && state.messages.isNotEmpty(),
+                            visible = !tailVisible && state.messages.isNotEmpty(),
                             enter = fadeIn() + scaleIn(initialScale = 0.85f),
                             exit = fadeOut() + scaleOut(targetScale = 0.85f),
                             modifier = Modifier
@@ -223,11 +287,8 @@ fun ChatScreen(
                         ) {
                             SmallFloatingActionButton(
                                 onClick = {
-                                    scope.launch {
-                                        if (state.messages.isNotEmpty()) {
-                                            listState.animateScrollToItem(state.messages.lastIndex)
-                                        }
-                                    }
+                                    followTail = true
+                                    scope.launch { keepTailInView() }
                                 },
                                 shape = CircleShape,
                                 containerColor = MaterialTheme.colorScheme.surface,
@@ -260,6 +321,20 @@ fun ChatScreen(
             onCompareAccelerators = onCompareAccelerators,
         )
     }
+}
+
+private fun offlineChipLabel(): String {
+    val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else Build.HARDWARE
+    val name = when (soc.uppercase()) {
+        "SM8850", "SM8850P" -> "骁龙 8 Elite Gen 5"
+        "SM8750", "SM8750P" -> "骁龙 8 Elite"
+        "SM8650", "SM8650P" -> "骁龙 8 Gen 3"
+        "SM8550", "SM8550P" -> "骁龙 8 Gen 2"
+        "SM8475" -> "骁龙 8+ Gen 1"
+        "SM8450" -> "骁龙 8 Gen 1"
+        else -> soc.ifBlank { "骁龙" }
+    }
+    return "纯端侧离线运行 · $name Hexagon NPU"
 }
 
 @Composable
@@ -306,7 +381,7 @@ private fun WelcomeEmptyState(
             onClick = {},
             label = {
                 Text(
-                    text = "纯端侧离线运行 · 骁龙 8 Gen 2 Hexagon NPU",
+                    text = offlineChipLabel(),
                     style = MaterialTheme.typography.labelSmall,
                 )
             },

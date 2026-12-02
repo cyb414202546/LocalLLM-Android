@@ -29,6 +29,7 @@ data class ChatMessage(
     val isStreaming: Boolean = false,
     val isWaitingFirstToken: Boolean = false,
     val thinkingExpanded: Boolean = false,
+    val hasFinalAnswer: Boolean = false,
     val errorText: String? = null,
     val metrics: MessageMetrics? = null,
 )

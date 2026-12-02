@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -28,10 +30,8 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LoadingIndicator
@@ -47,12 +47,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -219,7 +221,21 @@ private fun AssistantSpeechBubble(
     val palette = LocalChatPalette.current
 
     Column(horizontalAlignment = Alignment.Start) {
-        Row(verticalAlignment = Alignment.Top) {
+        if (message.thought.isNotBlank()) {
+            ThoughtSection(
+                thought = message.thought,
+                expanded = message.thinkingExpanded,
+                isStreamingThought = message.isStreaming && message.content.isBlank(),
+                onToggle = onToggleThinking,
+                modifier = Modifier
+                    .widthIn(max = maxWidth)
+                    .padding(bottom = 6.dp),
+            )
+        }
+        val showBubble = message.content.isNotEmpty() ||
+            message.errorText != null ||
+            (message.isWaitingFirstToken && message.thought.isBlank())
+        if (showBubble) Row(verticalAlignment = Alignment.Top) {
             BubbleTail(
                 color = palette.assistantBubble,
                 pointRight = false,
@@ -241,21 +257,14 @@ private fun AssistantSpeechBubble(
                     modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (message.isWaitingFirstToken) {
+                    if (message.isWaitingFirstToken && message.thought.isBlank()) {
                         PrefillWaitingIndicator(startedAtMs = message.timestampMs)
                     }
 
-                    if (message.thought.isNotBlank()) {
-                        ThoughtSection(
-                            thought = message.thought,
-                            expanded = message.thinkingExpanded,
-                            isStreamingThought = message.isStreaming && message.content.isBlank(),
-                            onToggle = onToggleThinking,
-                        )
-                    }
-
                     if (message.content.isNotEmpty()) {
-                        SelectionContainer {
+                        // SelectionContainer asks the parent list to bring the text into view
+                        // whenever the layout changes, which yanks a streaming bubble back to its top.
+                        val body: @Composable () -> Unit = {
                             MarkdownBubbleContent(
                                 markdown = message.content,
                                 textColor = palette.onAssistantBubble,
@@ -263,6 +272,11 @@ private fun AssistantSpeechBubble(
                                 accentColor = palette.accentGreen,
                                 onCopyCode = onCopyText,
                             )
+                        }
+                        if (message.isStreaming) {
+                            body()
+                        } else {
+                            SelectionContainer { body() }
                         }
                     }
 
@@ -375,55 +389,62 @@ private fun ThoughtSection(
     expanded: Boolean,
     isStreamingThought: Boolean,
     onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    val palette = LocalChatPalette.current
-    Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = palette.thoughtSurface,
-        border = BorderStroke(0.5.dp, palette.hairline),
-    ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(onClick = onToggle)
+                .padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = if (expanded) "收起思考" else "展开思考",
+                modifier = Modifier
+                    .size(16.dp)
+                    .rotate(if (expanded) 90f else 0f),
+                tint = muted,
+            )
+            Text(
+                text = if (isStreamingThought) "正在思考" else "思考",
+                style = MaterialTheme.typography.labelMedium,
+                color = muted,
+            )
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(onClick = onToggle)
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                    .height(IntrinsicSize.Min)
+                    .padding(start = 6.dp, top = 2.dp, bottom = 4.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Psychology,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        tint = palette.accentGreen,
-                    )
-                    Text(
-                        text = if (isStreamingThought) "正在深度思考..." else "深度思考过程",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Icon(
-                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = if (expanded) "收起" else "展开",
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                Box(
+                    modifier = Modifier
+                        .padding(vertical = 2.dp)
+                        .width(2.dp)
+                        .fillMaxHeight()
+                        .background(muted.copy(alpha = 0.45f)),
                 )
-            }
-            AnimatedVisibility(
-                visible = expanded,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut(),
-            ) {
                 Text(
                     text = thought.trim(),
-                    modifier = Modifier.padding(start = 10.dp, end = 10.dp, bottom = 9.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .padding(start = 8.dp)
+                        .weight(1f),
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Serif,
+                        fontStyle = FontStyle.Italic,
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                    ),
+                    color = muted,
                 )
             }
         }

@@ -515,7 +515,11 @@ Java_com_cyb_localllm_llm_LlamaNative_nativeGenerate(
         session->decode_tokens = generated;
         const double decode_sec = std::chrono::duration<double>(decode_end - decode_start).count();
         session->decode_tps = decode_sec > 0 ? generated / decode_sec : 0;
-        session->messages.emplace_back("assistant", answer);
+        std::string stored = answer;
+        if (session->thinking && answer.find("<think>") == std::string::npos) {
+            stored = "<think>\n" + answer;
+        }
+        session->messages.emplace_back("assistant", stored);
     } catch (const std::exception & error) {
         if (user != nullptr) {
             env->ReleaseStringUTFChars(user_text, user);

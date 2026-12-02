@@ -190,8 +190,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val enableThinking = state.enableThinking
         generationJob?.cancel()
         generationJob = viewModelScope.launch {
-            val contentBuilder = StringBuilder()
-            val thoughtBuilder = StringBuilder()
             try {
                 sessionManager.streamMessage(
                     prompt = prompt,
@@ -200,24 +198,24 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 ).collect { event ->
                     when (event) {
                         is StreamEvent.Delta -> {
-                            if (event.text.isNotEmpty()) contentBuilder.append(event.text)
-                            if (event.thought.isNotEmpty()) thoughtBuilder.append(event.thought)
-                            val updatedText = contentBuilder.toString()
-                            val updatedThought = thoughtBuilder.toString()
+                            val finalAnswer = event.text
+                            val updatedThought = event.thought
+                            val closed = finalAnswer.isNotEmpty()
+                            // Qwen3.5 often spends the whole budget inside <think> and only
+                            // drafts the reply there. Show that draft as the bubble until
+                            // the real text after </think> arrives.
+                            val shown = if (closed) finalAnswer else provisionalAnswer(updatedThought)
                             _uiState.update { current ->
                                 current.copy(
                                     messages = current.messages.map { msg ->
                                         if (msg.id == assistantMsgId) {
+                                            val justClosed = closed && !msg.hasFinalAnswer
                                             msg.copy(
-                                                content = updatedText,
+                                                content = shown,
                                                 thought = updatedThought,
                                                 isWaitingFirstToken = false,
-                                                // Auto-collapse thought once main answer starts streaming
-                                                thinkingExpanded = if (updatedText.isNotEmpty()) {
-                                                    false
-                                                } else {
-                                                    msg.thinkingExpanded
-                                                },
+                                                hasFinalAnswer = msg.hasFinalAnswer || closed,
+                                                thinkingExpanded = if (justClosed) false else msg.thinkingExpanded,
                                             )
                                         } else {
                                             msg
@@ -239,7 +237,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                             msg.copy(
                                                 isStreaming = false,
                                                 isWaitingFirstToken = false,
-                                                thinkingExpanded = false,
                                                 metrics = MessageMetrics(
                                                     wallTtftMs = m.wallTtftMs,
                                                     wallTotalMs = m.wallTotalMs,
@@ -485,4 +482,34 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             runCatching { sessionManager.closeAll() }
         }
     }
+}
+
+private fun provisionalAnswer(thought: String): String {
+    val lines = thought.lineSequence()
+        .map { it.trim().trim('*', ' ', '\t') }
+        .filter { it.isNotEmpty() }
+        .toList()
+    val labeled = Regex("""^(?:\d+\.\s*)?([A-Za-z][^:：]{0,48})[:：]\s*(.+)$""")
+    for (raw in lines.asReversed()) {
+        val match = labeled.find(raw)
+        val candidate = (if (match != null) match.groupValues[2] else raw)
+            .substringBefore(" (")
+            .substringBefore("（")
+            .trim()
+            .trim('"', '“', '”', '\'', '*', ' ')
+        if (candidate.length !in 1..80 || candidate.endsWith(':') || candidate.endsWith('：')) continue
+        val lower = candidate.lowercase()
+        if (lower.startsWith("wait") || lower.startsWith("let's") || lower.startsWith("okay") ||
+            lower.startsWith("actually") || lower.startsWith("however")
+        ) {
+            continue
+        }
+        val cjk = candidate.count { it.code > 0x2E80 }
+        val isAnswer = candidate.contains('=') ||
+            candidate.contains("等于") ||
+            Regex("""(?i)equals\s+\d""").containsMatchIn(candidate) ||
+            cjk * 2 >= candidate.length
+        if (isAnswer) return candidate
+    }
+    return ""
 }
