@@ -16,6 +16,7 @@ private const val TAG = "LocalLlmNpu"
 
 const val ACCEL_HTP = 0
 const val ACCEL_GPU = 1
+const val ACCEL_LITERT = 2
 
 private fun splitThink(raw: String, thinkingPrefill: Boolean): Pair<String, String> {
     // Thinking mode already opened <think> in the prompt, so the generated
@@ -38,6 +39,7 @@ data class EngineLoadResult(
     val modelPath: String,
     val initTimeMs: Long,
     val maxNumTokens: Int,
+    val accelerator: Int,
     val memoryAfter: MemorySnapshot,
 )
 
@@ -90,6 +92,11 @@ class LocalLlmSessionManager(private val appContext: Context) {
     private var activeMaxNumTokens: Int = 2048
     private var activeEnableThinking: Boolean = false
     private var activeAccelerator: Int = ACCEL_HTP
+    private val liteRt = LiteRtSession(appContext)
+
+    suspend fun resolveAccelerator(preferred: Int = ACCEL_HTP): Int = withContext(dispatcher) {
+        mutex.withLock { chooseAccelerator(preferred, allowFallback = true) }
+    }
 
     suspend fun ensureInitialized(
         modelPath: String,
@@ -97,7 +104,34 @@ class LocalLlmSessionManager(private val appContext: Context) {
         enableThinking: Boolean = false,
         accelerator: Int = ACCEL_HTP,
     ): EngineLoadResult = withContext(dispatcher) {
-        mutex.withLock { loadLocked(modelPath, maxNumTokens, enableThinking, accelerator) }
+        mutex.withLock { loadLocked(modelPath, maxNumTokens, enableThinking, accelerator, allowFallback = true) }
+    }
+
+    private fun chooseAccelerator(preferred: Int, allowFallback: Boolean): Int {
+        LlamaNative.prepare(appContext)
+        val probe = LlamaNative.nativeProbe()
+        Log.i(TAG, "Accelerators:\n$probe")
+        val htp = probe.lineValue("htp")
+        val gpu = probe.lineValue("gpu")
+        if (preferred == ACCEL_HTP && htp.isNotEmpty()) {
+            return ACCEL_HTP
+        }
+        if (preferred == ACCEL_GPU && gpu.isNotEmpty()) {
+            return ACCEL_GPU
+        }
+        if (preferred == ACCEL_LITERT && ModelLocator.liteRtModel(appContext) != null) {
+            return ACCEL_LITERT
+        }
+        if (allowFallback && preferred == ACCEL_HTP && gpu.isNotEmpty()) {
+            Log.w(TAG, "Hexagon HTP unavailable, using llama.cpp OpenCL GPU")
+            return ACCEL_GPU
+        }
+        val requestedMissing = (preferred == ACCEL_HTP && htp.isEmpty()) || (preferred == ACCEL_GPU && gpu.isEmpty())
+        if (allowFallback && requestedMissing && gpu.isEmpty() && ModelLocator.liteRtModel(appContext) != null) {
+            Log.w(TAG, "Hexagon HTP and llama.cpp OpenCL are unavailable, using LiteRT GPU")
+            return ACCEL_LITERT
+        }
+        error("没有可用的 Hexagon NPU 或 OpenCL GPU，不会回退到 CPU。\n$probe")
     }
 
     private fun loadLocked(
@@ -105,42 +139,61 @@ class LocalLlmSessionManager(private val appContext: Context) {
         maxNumTokens: Int,
         enableThinking: Boolean,
         accelerator: Int,
+        allowFallback: Boolean,
     ): EngineLoadResult {
-        LlamaNative.prepare(appContext)
-        val probe = LlamaNative.nativeProbe()
-        Log.i(TAG, "Hexagon devices: $probe")
-        if (!probe.contains("HTP") && !probe.contains("Hexagon")) {
-            error("Hexagon HTP was not selected: $probe")
+        val selected = chooseAccelerator(accelerator, allowFallback)
+        if (selected == ACCEL_LITERT) {
+            return loadLiteRtLocked(maxNumTokens, enableThinking)
         }
+        liteRt.close()
 
         var initMs = 0L
         val reload = handle == 0L || activeModelPath != modelPath || activeMaxNumTokens != maxNumTokens ||
-            activeAccelerator != accelerator
+            activeAccelerator != selected
         if (reload) {
             releaseLocked()
-            val backend = if (accelerator == ACCEL_GPU) "OpenCL GPU" else "Hexagon HTP"
+            val backend = if (selected == ACCEL_GPU) "OpenCL GPU" else "Hexagon HTP"
             Log.i(TAG, "Loading Q4_0 GGUF on $backend: $modelPath n_ctx=$maxNumTokens")
             val started = SystemClock.elapsedRealtime()
-            handle = LlamaNative.nativeLoad(modelPath, maxNumTokens, accelerator)
+            handle = LlamaNative.nativeLoad(modelPath, maxNumTokens, selected)
             initMs = SystemClock.elapsedRealtime() - started
             if (handle == 0L) {
                 error("$backend model load returned an empty session")
             }
             activeModelPath = modelPath
             activeMaxNumTokens = maxNumTokens
-            activeAccelerator = accelerator
+            activeAccelerator = selected
             Log.i(TAG, "$backend session ready in ${initMs}ms | ${DeviceMemoryMonitor.snapshot().formatSummary()}")
         }
         if (reload || activeEnableThinking != enableThinking) {
             LlamaNative.nativeReset(handle, enableThinking)
             activeEnableThinking = enableThinking
         }
-        return EngineLoadResult(modelPath, initMs, maxNumTokens, DeviceMemoryMonitor.snapshot())
+        return EngineLoadResult(modelPath, initMs, maxNumTokens, selected, DeviceMemoryMonitor.snapshot())
+    }
+
+    private fun loadLiteRtLocked(maxNumTokens: Int, enableThinking: Boolean): EngineLoadResult {
+        val model = ModelLocator.liteRtModel(appContext)
+            ?: error("没有可用的 .litertlm GPU 模型")
+        if (handle != 0L) {
+            runCatching { LlamaNative.nativeCancel(handle) }
+            runCatching { LlamaNative.nativeFree(handle) }
+            handle = 0
+        }
+        val initMs = liteRt.ensureLoaded(model.absolutePath, maxNumTokens, enableThinking)
+        activeModelPath = model.absolutePath
+        activeMaxNumTokens = maxNumTokens
+        activeEnableThinking = enableThinking
+        activeAccelerator = ACCEL_LITERT
+        return EngineLoadResult(model.absolutePath, initMs, maxNumTokens, ACCEL_LITERT, DeviceMemoryMonitor.snapshot())
     }
 
     suspend fun resetConversation(enableThinking: Boolean) = withContext(dispatcher) {
         mutex.withLock {
-            if (handle != 0L) {
+            if (activeAccelerator == ACCEL_LITERT) {
+                liteRt.reset(enableThinking)
+                activeEnableThinking = enableThinking
+            } else if (handle != 0L) {
                 LlamaNative.nativeReset(handle, enableThinking)
                 activeEnableThinking = enableThinking
             }
@@ -151,7 +204,11 @@ class LocalLlmSessionManager(private val appContext: Context) {
         prompt: String,
         enableThinking: Boolean,
         maxOutputTokens: Int = 512,
-    ): Flow<StreamEvent> = callbackFlow {
+    ): Flow<StreamEvent> {
+        if (activeAccelerator == ACCEL_LITERT) {
+            return liteRt.stream(prompt, enableThinking, maxOutputTokens).flowOn(dispatcher)
+        }
+        return callbackFlow {
         val started = SystemClock.elapsedRealtime()
         var firstTokenMs: Long? = null
         val answer = StringBuilder()
@@ -219,9 +276,14 @@ class LocalLlmSessionManager(private val appContext: Context) {
             )
         )
         close()
-    }.flowOn(dispatcher)
+        }.flowOn(dispatcher)
+    }
 
     fun cancelActiveGeneration() {
+        if (activeAccelerator == ACCEL_LITERT) {
+            liteRt.cancel()
+            return
+        }
         if (handle != 0L) {
             runCatching { LlamaNative.nativeCancel(handle) }
         }
@@ -244,7 +306,7 @@ class LocalLlmSessionManager(private val appContext: Context) {
         maxNumTokens: Int,
         accelerator: Int,
     ): NativeBenchmarkSummary {
-        loadLocked(modelPath, maxNumTokens, activeEnableThinking, accelerator)
+        loadLocked(modelPath, maxNumTokens, activeEnableThinking, accelerator, allowFallback = false)
         val started = SystemClock.elapsedRealtime()
         val values = LlamaNative.nativeBenchmark(handle, prefillTokens, decodeTokens)
         val elapsed = SystemClock.elapsedRealtime() - started
@@ -276,6 +338,7 @@ class LocalLlmSessionManager(private val appContext: Context) {
             runCatching { LlamaNative.nativeFree(handle) }
         }
         handle = 0
+        liteRt.close()
         activeModelPath = null
     }
 
@@ -299,4 +362,9 @@ class LocalLlmSessionManager(private val appContext: Context) {
             htp to gpu
         }
     }
+}
+
+private fun String.lineValue(key: String): String {
+    val prefix = "$key="
+    return lineSequence().firstOrNull { it.startsWith(prefix) }?.removePrefix(prefix)?.trim().orEmpty()
 }

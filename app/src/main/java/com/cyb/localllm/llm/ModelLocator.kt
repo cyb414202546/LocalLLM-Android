@@ -37,6 +37,20 @@ object ModelLocator {
         return File(context.filesDir, "htp").apply { mkdirs() }
     }
 
+    fun liteRtModel(context: Context): File? {
+        val dir = modelsDir(context)
+        return dir.listFiles { file ->
+            file.isFile && file.name.endsWith(".litertlm", ignoreCase = true)
+        }?.sortedWith(
+            compareByDescending<File> { it.name.contains("Qwen3.5-4B", ignoreCase = true) }
+                .thenByDescending { it.length() }
+        )?.firstOrNull()
+    }
+
+    fun liteRtCacheDir(context: Context): File {
+        return File(context.cacheDir, "litertlm_gpu_cache").apply { mkdirs() }
+    }
+
     fun discoverModels(context: Context): List<LocalModelFile> {
         val dir = modelsDir(context)
         val candidates = dir.listFiles { f ->

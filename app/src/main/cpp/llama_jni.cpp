@@ -15,6 +15,7 @@
 #include "llama.h"
 
 extern "C" ggml_backend_reg_t ggml_backend_hexagon_reg(void);
+extern "C" ggml_backend_reg_t ggml_backend_opencl_reg(void);
 
 namespace {
 
@@ -177,6 +178,26 @@ std::string cdsprpc_diag() {
     return "soname failed (" + message + ") but /vendor/lib64/libcdsprpc.so loaded";
 }
 
+std::string g_hexagon_error;
+std::string g_opencl_error;
+
+void register_backend(ggml_backend_reg_t (*factory)(), std::string & error) {
+    try {
+        ggml_backend_reg_t reg = factory();
+        if (reg == nullptr) {
+            error = "backend registry returned null";
+            return;
+        }
+        const char * name = ggml_backend_reg_name(reg);
+        if (name != nullptr && ggml_backend_reg_by_name(name) != nullptr) {
+            return;
+        }
+        ggml_backend_register(reg);
+    } catch (const std::exception & failure) {
+        error = failure.what();
+    }
+}
+
 void ensure_backends() {
     static bool ready = false;
     if (ready) {
@@ -189,13 +210,35 @@ void ensure_backends() {
     }
     llama_backend_init();
     if (ggml_backend_reg_by_name("HTP") == nullptr) {
-        ggml_backend_reg_t reg = ggml_backend_hexagon_reg();
-        if (reg == nullptr) {
-            throw std::runtime_error("ggml_backend_hexagon_reg failed. " + cdsprpc_diag());
+        register_backend(ggml_backend_hexagon_reg, g_hexagon_error);
+        if (!g_hexagon_error.empty()) {
+            g_hexagon_error += ". " + cdsprpc_diag();
         }
-        ggml_backend_register(reg);
+    }
+    if (ggml_backend_reg_by_name("OpenCL") == nullptr) {
+        register_backend(ggml_backend_opencl_reg, g_opencl_error);
     }
     ready = true;
+}
+
+std::string device_label(ggml_backend_dev_t device) {
+    const char * name = ggml_backend_dev_name(device);
+    const char * description = ggml_backend_dev_description(device);
+    std::string label = std::string(name != nullptr ? name : "") + " " +
+        (description != nullptr ? description : "");
+    return label;
+}
+
+bool label_has(const std::string & label, const char * token) {
+    return label.find(token) != std::string::npos;
+}
+
+bool is_htp_label(const std::string & label) {
+    return label_has(label, "HTP") || label_has(label, "Hexagon");
+}
+
+bool is_gpu_label(const std::string & label) {
+    return (label_has(label, "OpenCL") || label_has(label, "GPU")) && !is_htp_label(label) && !label_has(label, "CPU");
 }
 
 std::vector<ggml_backend_dev_t> accelerator_devices(bool opencl) {
@@ -203,56 +246,51 @@ std::vector<ggml_backend_dev_t> accelerator_devices(bool opencl) {
     const size_t count = ggml_backend_dev_count();
     for (size_t i = 0; i < count; ++i) {
         ggml_backend_dev_t device = ggml_backend_dev_get(i);
-        const char * name = ggml_backend_dev_name(device);
-        const char * description = ggml_backend_dev_description(device);
-        const std::string label = std::string(name != nullptr ? name : "") + " " +
-            (description != nullptr ? description : "");
-        const bool htp = label.find("HTP") != std::string::npos || label.find("Hexagon") != std::string::npos;
-        const bool gpu = label.find("OpenCL") != std::string::npos || label.find("GPU") != std::string::npos;
-        const bool cpu = label.find("CPU") != std::string::npos;
+        const std::string label = device_label(device);
         if (opencl) {
-            if (gpu && !htp && !cpu) {
+            if (is_gpu_label(label)) {
                 found.push_back(device);
             }
-        } else if (htp) {
+        } else if (is_htp_label(label)) {
             found.push_back(device);
         }
     }
     return found;
 }
 
-std::vector<ggml_backend_dev_t> hexagon_devices() {
-    std::vector<ggml_backend_dev_t> found;
-    const size_t count = ggml_backend_dev_count();
-    for (size_t i = 0; i < count; ++i) {
-        ggml_backend_dev_t device = ggml_backend_dev_get(i);
-        const char * name = ggml_backend_dev_name(device);
-        const char * description = ggml_backend_dev_description(device);
-        const std::string label = std::string(name ? name : "") + " " + (description ? description : "");
-        if (label.find("HTP") != std::string::npos || label.find("Hexagon") != std::string::npos) {
-            found.push_back(device);
-        }
-    }
-    return found;
-}
-
-std::string device_summary() {
+std::string join_devices(const std::vector<ggml_backend_dev_t> & devices) {
     std::ostringstream out;
-    const auto devices = hexagon_devices();
-    if (devices.empty()) {
-        out << "no Hexagon HTP device";
-        const size_t count = ggml_backend_dev_count();
-        for (size_t i = 0; i < count; ++i) {
-            ggml_backend_dev_t device = ggml_backend_dev_get(i);
-            out << "; " << ggml_backend_dev_name(device);
-        }
-        return out.str();
-    }
     for (size_t i = 0; i < devices.size(); ++i) {
         if (i > 0) {
             out << ", ";
         }
-        out << ggml_backend_dev_name(devices[i]) << " (" << ggml_backend_dev_description(devices[i]) << ")";
+        out << ggml_backend_dev_name(devices[i]);
+        const char * description = ggml_backend_dev_description(devices[i]);
+        if (description != nullptr && description[0] != '\0') {
+            out << " (" << description << ")";
+        }
+    }
+    return out.str();
+}
+
+std::string probe_report() {
+    std::ostringstream out;
+    out << "htp=" << join_devices(accelerator_devices(false));
+    out << "\ngpu=" << join_devices(accelerator_devices(true));
+    if (!g_hexagon_error.empty()) {
+        out << "\nhtp_error=" << g_hexagon_error;
+    }
+    if (!g_opencl_error.empty()) {
+        out << "\nopencl_error=" << g_opencl_error;
+    }
+    out << "\ndevs=";
+    const size_t count = ggml_backend_dev_count();
+    for (size_t i = 0; i < count; ++i) {
+        if (i > 0) {
+            out << ", ";
+        }
+        ggml_backend_dev_t device = ggml_backend_dev_get(i);
+        out << ggml_backend_dev_name(device);
     }
     return out.str();
 }
@@ -287,10 +325,7 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_com_cyb_localllm_llm_LlamaNative_nativeProbe(JNIEnv * env, jobject) {
     try {
         ensure_backends();
-        const std::string summary = device_summary();
-        if (summary.rfind("no Hexagon", 0) == 0) {
-            throw std::runtime_error(summary);
-        }
+        const std::string summary = probe_report();
         return env->NewStringUTF(summary.c_str());
     } catch (const std::exception & error) {
         throw_runtime(env, error.what());
@@ -308,9 +343,10 @@ Java_com_cyb_localllm_llm_LlamaNative_nativeLoad(JNIEnv * env, jobject, jstring 
         if (devices.empty()) {
             throw std::runtime_error(
                 opencl
-                    ? "Adreno OpenCL device not found. Refusing CPU fallback. " + device_summary()
-                    : "Hexagon HTP device not found. Refusing CPU fallback. " + device_summary());
+                    ? "OpenCL GPU device not found. Refusing CPU fallback. " + probe_report()
+                    : "Hexagon HTP device not found. Refusing CPU fallback. " + probe_report());
         }
+        const std::string selected_devices = join_devices(devices);
         devices.push_back(nullptr);
 
         llama_model_params model_params = llama_model_default_params();
@@ -356,11 +392,11 @@ Java_com_cyb_localllm_llm_LlamaNative_nativeLoad(JNIEnv * env, jobject, jstring 
         session->sampler = sampler;
         session->batch = llama_batch_ext_init(ctx);
         session->chunk = chunk;
-        session->device = device_summary();
+        session->device = selected_devices;
         session->messages.emplace_back(
             "system",
             opencl
-                ? "你是一个运行在骁龙 Adreno GPU 上的中文助手。回答应清晰、自然、简洁友好。"
+                ? "你是一个运行在手机 OpenCL GPU 上的中文助手。回答应清晰、自然、简洁友好。"
                 : "你是一个运行在骁龙 Hexagon NPU 上的中文助手。回答应清晰、自然、简洁友好。");
         return reinterpret_cast<jlong>(session);
     } catch (const std::exception & error) {

@@ -58,9 +58,9 @@ fun WeChatTopBar(
     }
 
     val (dotColor, statusText) = when {
-        isGenerating -> palette.accentGreen to if (useGpu) "Adreno GPU 正在生成..." else "Hexagon NPU 正在生成..."
-        engineStatus is EngineStatus.Ready -> palette.accentGreen to if (useGpu) "Adreno OpenCL · 就绪" else "Hexagon HTP · 就绪"
-        engineStatus is EngineStatus.Loading -> Color(0xFFE5A000) to if (useGpu) "正在把 Q4_0 加载到 GPU..." else "正在把 Q4_0 加载到 NPU..."
+        isGenerating -> palette.accentGreen to if (useGpu) "OpenCL GPU 正在生成..." else "Hexagon NPU 正在生成..."
+        engineStatus is EngineStatus.Ready -> palette.accentGreen to if (useGpu) "OpenCL GPU · 就绪" else "Hexagon HTP · 就绪"
+        engineStatus is EngineStatus.Loading -> Color(0xFFE5A000) to if (useGpu) "正在把模型加载到 OpenCL GPU..." else "正在把 Q4_0 加载到 NPU..."
         engineStatus is EngineStatus.MissingModel -> MaterialTheme.colorScheme.error to "未检测到 Q4_0 GGUF"
         engineStatus is EngineStatus.Error -> MaterialTheme.colorScheme.error to "NPU 初始化失败"
         else -> MaterialTheme.colorScheme.outline to "等待初始化"
@@ -141,7 +141,11 @@ fun WeChatTopBar(
                     trackColor = palette.accentGreen.copy(alpha = 0.18f),
                 )
                 Text(
-                    text = "正在把 Qwen3.5-4B Q4_0 加载到骁龙 Hexagon NPU...",
+                    text = if (useGpu) {
+                        "正在把模型加载到 OpenCL GPU..."
+                    } else {
+                        "正在把 Qwen3.5-4B Q4_0 加载到骁龙 Hexagon NPU..."
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

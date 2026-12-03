@@ -7,6 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.cyb.localllm.llm.ACCEL_GPU
 import com.cyb.localllm.llm.ACCEL_HTP
+import com.cyb.localllm.llm.ACCEL_LITERT
 import com.cyb.localllm.llm.DeviceMemoryMonitor
 import com.cyb.localllm.llm.LocalLlmSessionManager
 import com.cyb.localllm.llm.LocalModelFile
@@ -87,21 +88,32 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val thinking = _uiState.value.enableThinking
 
         viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    selectedModel = target,
-                    engineStatus = EngineStatus.Loading(target.displayName),
-                )
-            }
+            val preferred = if (_uiState.value.useGpu) ACCEL_GPU else ACCEL_HTP
             try {
+                val selected = sessionManager.resolveAccelerator(preferred)
+                _uiState.update {
+                    it.copy(
+                        selectedModel = target,
+                        useGpu = selected != ACCEL_HTP,
+                        engineStatus = EngineStatus.Loading(target.displayName),
+                        snackbarMessage = when {
+                            preferred == ACCEL_HTP && selected == ACCEL_GPU ->
+                                "未检测到 Hexagon NPU，已改用 OpenCL GPU"
+                            selected == ACCEL_LITERT ->
+                                "未检测到 Hexagon NPU，已改用 LiteRT OpenCL GPU"
+                            else -> it.snackbarMessage
+                        },
+                    )
+                }
                 val res = sessionManager.ensureInitialized(
                     modelPath = target.file.absolutePath,
                     maxNumTokens = maxTokens,
                     enableThinking = thinking,
-                    accelerator = if (_uiState.value.useGpu) ACCEL_GPU else ACCEL_HTP,
+                    accelerator = selected,
                 )
                 _uiState.update {
                     it.copy(
+                        useGpu = res.accelerator != ACCEL_HTP,
                         engineStatus = EngineStatus.Ready(
                             modelName = target.displayName,
                             initTimeMs = res.initTimeMs,

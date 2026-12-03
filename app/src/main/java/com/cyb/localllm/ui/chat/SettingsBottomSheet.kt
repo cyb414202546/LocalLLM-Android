@@ -125,7 +125,7 @@ fun SettingsBottomSheet(
 
                     Text(
                         text = if (state.useGpu) {
-                            "加速后端：llama.cpp OpenCL · 仅 Adreno GPU（Q4_0，不回退 CPU）"
+                            "加速后端：OpenCL GPU。优先 Hexagon；没有 NPU 时用 llama.cpp OpenCL，再没有则用 LiteRT"
                         } else {
                             "加速后端：llama.cpp ggml-hexagon · 仅 HTP（Q4_0，不回退 CPU）"
                         },
@@ -144,7 +144,7 @@ fun SettingsBottomSheet(
                             onClick = { onSelectAccelerator(true) },
                             enabled = !state.isGenerating && !state.isRunningBenchmark,
                             shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                        ) { Text("Adreno GPU") }
+                        ) { Text("OpenCL GPU") }
                     }
 
                     Text(

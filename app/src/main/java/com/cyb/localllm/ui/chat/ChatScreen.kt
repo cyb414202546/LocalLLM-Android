@@ -323,7 +323,7 @@ fun ChatScreen(
     }
 }
 
-private fun offlineChipLabel(): String {
+private fun offlineChipLabel(useGpu: Boolean): String {
     val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else Build.HARDWARE
     val name = when (soc.uppercase()) {
         "SM8850", "SM8850P" -> "骁龙 8 Elite Gen 5"
@@ -334,7 +334,8 @@ private fun offlineChipLabel(): String {
         "SM8450" -> "骁龙 8 Gen 1"
         else -> soc.ifBlank { "骁龙" }
     }
-    return "纯端侧离线运行 · $name Hexagon NPU"
+    val backend = if (useGpu) "OpenCL GPU" else "Hexagon NPU"
+    return "纯端侧离线运行 · $name $backend"
 }
 
 @Composable
@@ -381,7 +382,7 @@ private fun WelcomeEmptyState(
             onClick = {},
             label = {
                 Text(
-                    text = offlineChipLabel(),
+                    text = offlineChipLabel(state.useGpu),
                     style = MaterialTheme.typography.labelSmall,
                 )
             },
@@ -521,7 +522,7 @@ private fun EngineErrorView(
         )
         Spacer(modifier = Modifier.height(10.dp))
         Text(
-            text = "Hexagon NPU 初始化失败（不会回退到 CPU）",
+            text = "NPU 和 GPU 都不可用（不会回退到 CPU）",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
         )
