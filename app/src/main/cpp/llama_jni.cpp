@@ -1,15 +1,20 @@
 #include <jni.h>
 
+#include <android/log.h>
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#define LLM_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "LocalLlmNpu", __VA_ARGS__)
 
 #include "ggml-backend.h"
 #include "llama.h"
@@ -125,6 +130,19 @@ std::vector<llama_token> tokenize(const llama_vocab * vocab, const std::string &
     }
     tokens.resize(static_cast<size_t>(written));
     return tokens;
+}
+
+int htp_chunk() {
+    const char * value = std::getenv("LLAMA_HTP_CHUNK");
+    if (value == nullptr || value[0] == '\0') {
+        return 128;
+    }
+    char * end = nullptr;
+    const long parsed = std::strtol(value, &end, 10);
+    if (end == value || parsed < 128 || parsed > 512) {
+        return 128;
+    }
+    return static_cast<int>(parsed);
 }
 
 void decode_tokens(Session & session, const std::vector<llama_token> & tokens, bool logits_on_last) {
@@ -361,9 +379,9 @@ Java_com_cyb_localllm_llm_LlamaNative_nativeLoad(JNIEnv * env, jobject, jstring 
             throw std::runtime_error(opencl ? "failed to load GGUF onto OpenCL GPU" : "failed to load GGUF onto Hexagon HTP");
         }
 
-        const int chunk = opencl ? 512 : 128;
+        const int chunk = opencl ? 512 : htp_chunk();
         llama_context_params context_params = llama_context_default_params();
-        context_params.n_ctx = static_cast<uint32_t>(n_ctx > 0 ? n_ctx : 2048);
+        context_params.n_ctx = static_cast<uint32_t>(n_ctx > 0 ? n_ctx : 4096);
         context_params.n_batch = static_cast<uint32_t>(chunk);
         context_params.n_ubatch = static_cast<uint32_t>(chunk);
         context_params.n_threads = 4;
@@ -524,8 +542,29 @@ Java_com_cyb_localllm_llm_LlamaNative_nativeGenerate(
         std::string answer;
         int generated = 0;
         const auto decode_start = std::chrono::steady_clock::now();
-        const int limit = max_tokens > 0 ? max_tokens : 512;
+        const int32_t ctx_tokens = static_cast<int32_t>(llama_n_ctx(session->ctx));
+        const int32_t room = std::max(1, ctx_tokens - session->n_past);
+        const int32_t requested = max_tokens > 0 ? max_tokens : room;
+        const int limit = std::min(requested, room);
+        std::vector<llama_token> eog_ids;
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        eog_ids.reserve(8);
+        for (int32_t token = 0; token < n_vocab; ++token) {
+            if (llama_vocab_is_eog(vocab, token)) {
+                eog_ids.push_back(token);
+            }
+        }
+        LLM_LOGI("decode start n_ctx=%d n_past=%d limit=%d", ctx_tokens, session->n_past, limit);
         while (generated < limit && !session->cancel.load()) {
+            const bool think_open = session->thinking && answer.find("</think>") == std::string::npos;
+            if (think_open) {
+                float * logits = llama_get_logits_ith(session->ctx, -1);
+                if (logits != nullptr) {
+                    for (const llama_token eog : eog_ids) {
+                        logits[eog] = -1.0e30f;
+                    }
+                }
+            }
             const llama_token id = llama_sampler_sample(session->sampler, session->ctx, -1);
             if (llama_vocab_is_eog(vocab, id)) {
                 break;
@@ -551,6 +590,11 @@ Java_com_cyb_localllm_llm_LlamaNative_nativeGenerate(
         session->decode_tokens = generated;
         const double decode_sec = std::chrono::duration<double>(decode_end - decode_start).count();
         session->decode_tps = decode_sec > 0 ? generated / decode_sec : 0;
+        LLM_LOGI(
+            "decode stop tokens=%d limit=%d think_closed=%d",
+            generated,
+            limit,
+            answer.find("</think>") != std::string::npos ? 1 : 0);
         std::string stored = answer;
         if (session->thinking && answer.find("<think>") == std::string::npos) {
             stored = "<think>\n" + answer;

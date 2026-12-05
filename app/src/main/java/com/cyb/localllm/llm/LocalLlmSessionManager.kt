@@ -89,7 +89,7 @@ class LocalLlmSessionManager(private val appContext: Context) {
 
     private var handle: Long = 0
     private var activeModelPath: String? = null
-    private var activeMaxNumTokens: Int = 2048
+    private var activeMaxNumTokens: Int = 4096
     private var activeEnableThinking: Boolean = false
     private var activeAccelerator: Int = ACCEL_HTP
     private val liteRt = LiteRtSession(appContext)
@@ -100,8 +100,8 @@ class LocalLlmSessionManager(private val appContext: Context) {
 
     suspend fun ensureInitialized(
         modelPath: String,
-        maxNumTokens: Int = 2048,
-        enableThinking: Boolean = false,
+        maxNumTokens: Int = 4096,
+        enableThinking: Boolean = true,
         accelerator: Int = ACCEL_HTP,
     ): EngineLoadResult = withContext(dispatcher) {
         mutex.withLock { loadLocked(modelPath, maxNumTokens, enableThinking, accelerator, allowFallback = true) }
@@ -221,15 +221,12 @@ class LocalLlmSessionManager(private val appContext: Context) {
                 LlamaNative.nativeReset(handle, enableThinking)
                 activeEnableThinking = enableThinking
             }
-            // A thinking trace on Qwen3.5 often spends several hundred tokens before
-            // the closing tag. The old 512 cap ended inside the trace, so the answer never appeared.
-            val outputBudget = maxOutputTokens.coerceAtLeast(
-                (activeMaxNumTokens - 640).coerceIn(768, 1536)
-            )
+            // The native loop stops at the context positions still free, and withholds
+            // the end-of-turn token until </think> has been generated.
             LlamaNative.nativeGenerate(
                 handle,
                 prompt,
-                outputBudget,
+                activeMaxNumTokens,
                 enableThinking,
                 object : PieceCallback {
                     override fun onPiece(text: String) {
